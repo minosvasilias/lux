@@ -1,6 +1,6 @@
 # Earlier work this builds on
 
-Nearly everything in Lux is somebody else's idea, put together in one place. These are the 46 works that the code of Lux's engines names (the one in this repository and a second one that renders live), by year, with what they are used for. If yours is missing or described badly, please open an issue.
+Nearly everything in Lux is somebody else's idea, put together in one place. These are the 46 works that the code of Lux's engines names (the two in this repository and a third one that renders live), by year, with what they are used for. If yours is missing or described badly, please open an issue.
 
 | Year | Who | Used for |
 |---|---|---|
@@ -55,6 +55,6 @@ Nearly everything in Lux is somebody else's idea, put together in one place. The
 
 - [OptiX](https://developer.nvidia.com/rtx/ray-tracing/optix) and [CUDA](https://developer.nvidia.com/cuda-toolkit) by NVIDIA find where rays hit and run everything on the card. Neither is included here; each has its own licence.
 - [Open Image Denoise](https://www.openimagedenoise.org/) by Intel (Apache 2.0) smooths the last grain. Not included here.
-- [Blender and Cycles](https://www.blender.org/) are what Lux is measured against. So that both programs mean the same thing by a material, a few functions in `engine/common.cuh` and `engine/inst.h` follow formulas from Cycles' source (bumpy surfaces, coats, the noise that decides which windows are lit). Cycles is under the Apache License 2.0, Copyright Blender Foundation.
+- [Blender and Cycles](https://www.blender.org/) are what Lux is measured against. So that both programs mean the same thing by a material, a few functions in `common.cuh` and `inst.h` (in `engine/lamps` and `engine/sun`) follow formulas from Cycles' source (bumpy surfaces, coats, the noise that decides which windows are lit). Cycles is under the Apache License 2.0, Copyright Blender Foundation.
 - The film curve is AgX by Troy Sobotka, in the polynomial form by Benjamin Wrensch.
 - The modelling uses NumPy, SciPy, Shapely, Pillow and mapbox_earcut.

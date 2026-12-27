@@ -16,11 +16,7 @@ struct CamBasis { float3 o, r, u, f; };                      // d = f + r*x + u*
 
 // world-space irradiance cells
 struct CellV { float3 vr; float n; float3 vg; float inv; float3 vb; float sun; };     // vector irradiance per colour channel; inv: mean 1/distance to what the cell sees; sun: did any test ray reach the sun, here or in a neighbour
-#ifdef INST
 struct CellP { float3 p; uint32_t n, inst; };      // a surface point that fell into the cell, oct normal, which copy it belongs to
-#else
-struct CellP { float3 p; uint32_t n; };                                                  // a surface point that fell into the cell, oct normal
-#endif
 struct CellE { float3 e; float n; float3 s; float pad; };                                // coarse scalar irradiance: s from the sun, e from everything else
 
 struct Win { float3 c; float area; float3 u; float hu; float3 v; float hv; float3 n; float b; };     // a window as one rectangle: centre, half axes, normal, brightness
@@ -30,7 +26,6 @@ struct Patch { float3 c; float w; };     // a sunlit spot: centre and reflected 
 struct MPhot;
 // Inherited rays: a light patch keeps the list of rays it asked. A pixel inside it picks a few of them, traces them again from its own position, and adds only the difference.
 struct GRec { uint32_t d, e; float ip, dist; };          // a gather ray: direction, irradiance / pi it gave the patch, 1 / (pi x density), how far it went
-#ifdef INST      // scenes made of placed copies: every mesh once, a list of placements, and a tree over all lights
 #define NPT 4      // a patch is measured from up to four of its own points: a single one may lie in a crack or under an edge
 struct LRec { uint32_t tri, uv; float w; uint32_t e, inst; float a; };      // a: the share of these rays that was traced at all (already in w)
 struct Inst { float4 r[3]; };                                                                      // object to world
@@ -38,33 +33,18 @@ struct LBin { int8_t n[6][4]; uint16_t share[6], end[6]; };      // 48 bytes: th
 struct WLight { float3 c; float rad; uint32_t inst, tri0, ntri; float phi; };                         // one glowing piece in the world; rad: radius of a ball that looks as big from far away
 struct TileL { uint32_t n; float tree; uint32_t id[32]; uint8_t m[32]; };      // the lights that matter most for the shiny surfaces a block of 8 x 8 pixels sees: their leaves in the light tree, and which of eight points spread over the block see them. tree: share of the shadow rays for everybody else
 struct LNode { float3 c; float r; float3 ax; float phi; float cosO; int child, light, n; };      // a group of lights: middle, radius, main direction, power, spread of directions. child: first of two neighbours; light: which one, in a leaf; n: how many
-#else
-struct LRec { uint32_t tri, uv; float w; uint32_t e; };
-#define NPT 1
-#endif
       // a light sample: the point on a glowing triangle, one over its density, the irradiance it gave the patch
 struct DReq { float3 p; uint32_t px, ng, ns, n, cell; float3 w; float fac; };      // a pixel's question: where, facing which way, in which patch, how much the answer counts, and the patch's own bump factor
-#ifdef INST
 #include "live_ltree_shared.h"
 #include "live_cam_shared.h"
 #include "live_wild_shared.h"
-#else
-struct LPack;
-#endif
 // Queues between the small ray programs of wave.cuh: a hit whose path goes on (64 bytes), and a lamp chosen for a highlight on the way (48 bytes). slot: portion of the list times rays per portion, plus the ray
 struct WQ { float3 p; float t; float3 d; uint32_t prim; float T; uint32_t inst; float2 b; uint32_t slot, r, side, pad; }; struct WS { float3 o; float t; float3 f; uint32_t slot; float3 d; uint32_t w; }; struct WG { uint32_t prim, inst; float2 b; uint32_t nv, wo; uint16_t al, mat, T[3], col[3]; uint32_t slot, w; };      // WG: a highlight that asks for a lamp; al, T, col are halves; mat: highest bit: seen from behind
 struct Params {
-#ifdef INST
   WQ* wq; WS* ws; const WS* wss; uint32_t* wqn; uint32_t wqcap, wscap, wlcap, wat; int naim; float aimf; int wkind, wreg, wopt, wtn;      // wave.cuh: queues, how much is in them (wqn[0], wqn[1]), room, first portion of this batch, kind of cell, whether coarse cells asked for are to be registered
-#endif
-#ifdef CLK
-  uint32_t* ckb;      // measuring only (-DCLK): cycles per thread and kind of work
-#endif
-#ifdef INST
   float4* lay; int nlay;      // the layers for the learned reconstruction (net_layers.cuh), or nothing; how many
   OptixTraversableHandle tlas; const Inst* inst; const uint16_t* triMat; const WLight* wl; const LNode* ln; const uint32_t *lpar, *lleaf, *il, *lg; TileL* tl; int tlw; float tlq, gaim, tlw2; cudaTextureObject_t hz; float4* hzb; float3 hzc; float hzcell, hzdz; int hzn, hznz, hzl; float far_, cdist, lavg; int cmost; uint32_t cown; int ctry; int photonsOn; WildP wd; const LBin* lbin; const uint32_t* ibin; int sides; const LPack* lp; const uint32_t *lpm, *lpl, *lpu;      /* the wide light tree (live_ltree.h); lpm: lamps by their place in it, lpl: where each lamp is, lpu: the way up */
   LQ* lq; uint32_t lqp, lqw; int lcopt; uint32_t *lqn, *lcn; uint32_t lqcap; float4 *lcd /* for studies: first part squared, later part, later part squared, kind of surface */, *lamps, *white; float* lcp; /* how many of a pixel's looks went on */ /* white: light split by glass, before it got its colour; w: sum of squares */ float3 lcz, lcax, lcay; float lcox, lcoy, lcpf, lcthr, lcrays, lcr, lcf, lcq, lcq0, lcgo, lcx; float lcgl, lcga, lcaim; int lcrr, lchz;      /* the camera of single pictures (live_cam.h) */
-#endif
   float4* dlay;      // two layers of corrections to the smooth patches, from two halves of the patches (agree() in kernels.cu)
   int cmerge;      // from this size step on, coarse cells are shared between copies
   float glp;      // how often at least a gather ray asks the varnish of a matte surface

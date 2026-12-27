@@ -21,7 +21,9 @@ def frames(pos, x, y, z, scale=1.0):
 def as34(M):
     if isinstance(M, tuple): return np.concatenate([M[0], np.asarray(M[1], float)[:, None]], 1)[None]      # a transform of geo.py: (R, t)
     M = np.asarray(M, float); return M[None] if M.ndim == 2 else M
-SKY = {}      # an asset that brings its own sky (the city) puts horizon, zenith, ground, glow, glow_k, glow_p here
+SKY = {}      # a scene's sky: horizon, zenith, ground, glow, glow_k, glow_p
+SUN = {}      # its sun: dir (where the light goes), irr (how strong, red green blue), angle (how wide, degrees). A scene with a sun is rendered by engine/build/lux_sun
+LOOK = {}      # how its pictures are developed: ev (stops), white (white balance)
 MOOD = {}      # (assembly, number of the placement) -> one mood per copy
 def mood(gain=1.0, colour=(1, 1, 1), lit=1.0):
     """How the lamps of a copy burn: gain and colour multiply all of them, lit is the share of rooms with somebody at home (1: leave every lamp on). Arrays give one mood per copy."""

@@ -1,5 +1,5 @@
 Lux
 Copyright 2026 minosvasilias
 
-A few functions in engine/common.cuh and engine/inst.h follow formulas from the source of
+A few functions in common.cuh and inst.h (in engine/lamps and engine/sun) follow formulas from the source of
 Cycles (https://projects.blender.org/blender/cycles), Copyright Blender Foundation, Apache License 2.0.

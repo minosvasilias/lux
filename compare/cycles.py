@@ -29,7 +29,7 @@ def img(name, data):
     if name not in imgs: i = imgs[name] = bpy.data.images.load(os.path.realpath(f"{S}/tex/{name}.png")); i.colorspace_settings.name = "Non-Color" if data else "sRGB"; i.alpha_mode = "CHANNEL_PACKED"
     return imgs[name]
 def coat():
-    """The share of light that a coat, a sheet or a leaf reflects, as one group for all materials: lux's coatF() (engine/common.cuh), step by step. A rough coat is many small mirrors, and the viewer sees mostly those that face
+    """The share of light that a coat, a sheet or a leaf reflects, as one group for all materials: lux's coatF() (engine/lamps/common.cuh), step by step. A rough coat is many small mirrors, and the viewer sees mostly those that face
     them; the index is therefore looked up at the cosine of these facets (from roughness and view), not at the one of the average normal, which on matt bumpy things went up to a full mirror at the edges."""
     g = bpy.data.node_groups.get("coat")
     if g: return g
@@ -123,7 +123,7 @@ def material(name, m, tint, vol=False, soak=False):      # tint: the part carrie
         L((e if vol or "plainlight" in TEST else mix(nd("ShaderNodeNewGeometry").outputs["Backfacing"], e, None)).outputs[0], out.inputs[0])
     return mt
 
-# ---------------------------------------------------------------- who is at home: lux.bin.mood, one number per copy (kit/citykit.py mood(); same decisions as moods() in engine/inst.h)
+# ---------------------------------------------------------------- who is at home: lux.bin.mood, one number per copy (kit/citykit.py mood(); same decisions as moods() in engine/lamps/inst.h)
 table = None
 def white(x, y, z):      # Blender's White Noise in 3D, value output
     U = np.uint32; u = [np.ascontiguousarray(v, np.float32).view(U) for v in (x, y, z)]; r = lambda v, k: v << U(k) | v >> U(32 - k); s = U(0xdeadbeef + (3 << 2) + 13); a, b, c = u[0] + s, u[1] + s, u[2] + s

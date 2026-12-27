@@ -15,9 +15,6 @@ static DEV float dt(float3 a, float3 b) { return a.x * b.x + a.y * b.y + a.z * b
 static DEV float3 octD(uint32_t v) { float x = (v & 0xffff) * (2.f / 65535.f) - 1.f, y = (v >> 16) * (2.f / 65535.f) - 1.f, z = 1.f - fabsf(x) - fabsf(y), t = fmaxf(-z, 0.f); x += x >= 0 ? -t : t; y += y >= 0 ? -t : t; float l = 1 / sqrtf(x * x + y * y + z * z); return f3(x * l, y * l, z * l); }
 __global__ void kSmooth(const uint32_t* list, uint32_t n, const uint64_t* K, uint32_t cap, const CellP* pos, const CellV* in, CellV* out, float cmin, int step, float reach, int split, float3 off) {      // off: where the grid of patches starts this round; without it no neighbour is ever found in a moved grid
   uint32_t k = blockIdx.x * blockDim.x + threadIdx.x; if (k >= n) return; uint32_t i = list[k]; const CellV c = in[i]; if (c.n <= 0) { out[i] = c; return; } u64 key = K[i]; int lv = (int)(key >> 57) & 31; unsigned side = ((unsigned)(key >> 62) & 1) | split << 1; float s = cmin * (1 << lv);
-#ifdef INST
-  side |= pos[(size_t)i * NPT].inst << 2;
-#endif
  
   float3 p = pos[(size_t)i * NPT].p, N = octD(pos[(size_t)i * NPT].n); float sg = copysignf(1.f, N.z), a = -1.f / (sg + N.z), b = N.x * N.y * a; float3 T = f3(1.f + sg * N.x * N.x * a, sg * b, -sg * N.x), B = f3(b, sg + N.y * N.y * a, -N.y); float r = reach / fmaxf(c.inv, 1e-3f), W = 1, I = c.inv; float3 R = c.vr, G = c.vg, Q = c.vb; int last[24], m = 0; float sun = c.sun;
   for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
@@ -67,10 +64,38 @@ __global__ void kAgKeep(int w, int h, int step, float need, const float4* a, con
   const float g = fminf(fmaxf((S / T - need) / (1 - need), 0.f), 1.f); float4 p = a[i], q = b[i]; if (la) { const float4 c = la[i], d = lb[i]; p.x -= c.x; p.y -= c.y; p.z -= c.z; q.x -= d.x; q.y -= d.y; q.z -= d.z; } float4 o = out[i]; out[i] = make_float4(o.x + g * .5f * (p.x + q.x), o.y + g * .5f * (p.y + q.y), o.z + g * .5f * (p.z + q.z), 0);
 }
 __global__ void kAgOut(int n, const float4* d, const float4* alb, float4* acc) { int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= n) return; float4 a = acc[i]; const float w = fmaxf(a.w, 1.f), s = 1 / w; const float4 t = alb[i], v = d[i]; acc[i] = make_float4(fmaxf(a.x + v.x * (t.x * s + .04f) * w, 0.f), fmaxf(a.y + v.y * (t.y * s + .04f) * w, 0.f), fmaxf(a.z + v.z * (t.z * s + .04f) * w, 0.f), a.w); }
-void agree(int w, int h, const float4* lay, float4* acc, const float4* alb, const float4* nrm, int levels, float need, float4* t) {      // t: room for five pictures
-  const int n = w * h; float4 *a = t, *b = t + n, *c = t + 2 * (size_t)n, *d = t + 3 * (size_t)n, *o = t + 4 * (size_t)n; const dim3 g((w + 15) / 16, (h + 15) / 16), k(16, 16); cudaMemsetAsync(o, 0, (size_t)n * 16, 0); kAgIn<<<(n + 255) / 256, 256>>>(n, lay, acc, alb, a, b);
-  for (int l = 0; l < levels; l++) { kAgBlur<<<g, k>>>(w, h, 1 << l, alb, nrm, acc, a, b, c, d); kAgKeep<<<g, k>>>(w, h, 1 << l, need, a, b, c, d, o); std::swap(a, c); std::swap(b, d); } kAgKeep<<<g, k>>>(w, h, 1 << levels, need, a, b, nullptr, nullptr, o); kAgOut<<<(n + 255) / 256, 256>>>(n, o, alb, acc);
+// The same for corrections to the denoised picture: no pixel may leave the range between what the denoiser and each of the two halves say about it. Where the fine detail of a glint is kept and its coarse
+// detail is not, the pixels beside it would get less than nothing, and stood there as black dots.
+__global__ void kAgBound(int n, const float4* d, const float4* alb, const float4* lay, const float4* in, float4* out) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= n) return; const float w = fmaxf(in[i].w, 1.f); const float *c = &in[i].x, *t = &alb[i].x, *e = &d[i].x, *p = &lay[i].x, *q = &lay[(size_t)n + i].x; float r[3];
+  for (int k = 0; k < 3; k++) { const float a = 2 * p[k], b = 2 * q[k]; r[k] = fmaxf(c[k] + fminf(fmaxf(e[k] * (t[k] + .04f * w), fminf(fminf(a, b), 0.f)), fmaxf(fmaxf(a, b), 0.f)), 0.f); } out[i] = make_float4(r[0], r[1], r[2], in[i].w);
 }
+// A pixel that outshines its surroundings (their geometric mean, which a few bright ones hardly move) by more than "peak" says nothing about its neighbours: the sum over the window would be the sum of this one pixel, everything
+// around it would count as agreed, and its light, spread over 70 pixels, would lift their raw noise. (A prism in the church did this at ten thousand times its surroundings; real glints on the table stay below a few hundred.) So what it has above that is judged on the spot: a, b go on without it, own gets the harmonic mean of both halves.
+__global__ void kAgPeak(int w, int h, float peak, const float4* a, const float4* b, float4* oa, float4* ob, float4* own) {
+  const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y; if (x >= w || y >= h) return; const int i = y * w + x; auto lum = [](const float4& p) { return .3f * fabsf(p.x) + .6f * fabsf(p.y) + .1f * fabsf(p.z); }; float s = 0; int n = 0;
+  for (int v = -3; v <= 3; v++) for (int u = -3; u <= 3; u++) { const int X = x + u, Y = y + v; if ((!u && !v) || X < 0 || Y < 0 || X >= w || Y >= h) continue; const int j = Y * w + X; s += logf(.02f + .5f * (lum(a[j]) + lum(b[j]))); n++; }
+  const float most = peak * expf(s / n); const float4 p = a[i], q = b[i]; const float f = fminf(1.f, most / fmaxf(lum(p), 1e-9f)), g = fminf(1.f, most / fmaxf(lum(q), 1e-9f)); oa[i] = make_float4(p.x * f, p.y * f, p.z * f, 0); ob[i] = make_float4(q.x * g, q.y * g, q.z * g, 0);
+  auto both = [&](float c, float d) { c *= 1 - f; d *= 1 - g; return c * d > 0 ? 2 * c * d / (c + d) : 0.f; }; own[i] = make_float4(both(p.x, q.x), both(p.y, q.y), both(p.z, q.z), 0);
+}
+void agree(int w, int h, const float4* lay, float4* acc, const float4* alb, const float4* nrm, int levels, float need, float4* t, float4* bounded, float peak) {      // t: room for five pictures
+  const int n = w * h; float4 *a = t, *b = t + n, *c = t + 2 * (size_t)n, *d = t + 3 * (size_t)n, *o = t + 4 * (size_t)n; const dim3 g((w + 15) / 16, (h + 15) / 16), k(16, 16); cudaMemsetAsync(o, 0, (size_t)n * 16, 0); kAgIn<<<(n + 255) / 256, 256>>>(n, lay, acc, alb, a, b); if (peak > 0) { kAgPeak<<<g, k>>>(w, h, peak, a, b, c, d, o); std::swap(a, c); std::swap(b, d); }
+  for (int l = 0; l < levels; l++) { kAgBlur<<<g, k>>>(w, h, 1 << l, alb, nrm, acc, a, b, c, d); kAgKeep<<<g, k>>>(w, h, 1 << l, need, a, b, c, d, o); std::swap(a, c); std::swap(b, d); } kAgKeep<<<g, k>>>(w, h, 1 << levels, need, a, b, nullptr, nullptr, o); if (bounded) kAgBound<<<(n + 255) / 256, 256>>>(n, o, alb, lay, acc, bounded); else kAgOut<<<(n + 255) / 256, 256>>>(n, o, alb, acc);
+}
+// Two halves of the samples: their sum, and what each of them (plain mean, with its inherited rays) has more than the denoised picture. agree() then keeps what both have in common, so the denoiser's own errors
+// (glints it takes for noise, soft edges) go away as the samples grow, instead of staying for good.
+// The mean of both halves, whatever their numbers of samples: where a half looks more often is decided by the noise of the other one, so each half alone is right on average, and so is their plain mean. Weighted by the numbers
+// of samples it would be too dark: a pixel that happened to catch a glint gets more samples, and these thin out the glint.
+__global__ void kHalves(int n, const float4* a, const float4* b, float4* dlay, float4* o) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= n) return; const float4 p = a[i], q = b[i]; const float w = p.w + q.w, s = p.w > 0 ? (q.w > 0 ? .5f : 1.f) * w / p.w : 0.f, t = q.w > 0 ? (p.w > 0 ? .5f : 1.f) * w / q.w : 0.f; o[i] = make_float4(p.x * s + q.x * t, p.y * s + q.y * t, p.z * s + q.z * t, w);
+  if (dlay) for (int h = 0; h < 2; h++) { float4& d = dlay[(size_t)h * n + i]; const float k = h ? t : s; d.x *= k; d.y *= k; d.z *= k; }
+}
+void joinHalves(int n, const float4* a, const float4* b, float4* dlay, float4* o) { kHalves<<<(n + 255) / 256, 256>>>(n, a, b, dlay, o); }
+__global__ void kLeft(int n, const float4* a0, const float4* a1, const float4* f0, const float4* f1, const float4* dlay, const float4* den, float4* lay, float4* out) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= n) return; const float w = fmaxf(a0[i].w + a1[i].w, 1.f); const float4 d = den[i]; out[i] = make_float4(d.x * w, d.y * w, d.z * w, w);
+  for (int h = 0; h < 2; h++) { const float4 a = (h ? a1 : a0)[i], f = (h ? f1 : f0)[i], q = dlay ? dlay[(size_t)h * n + i] : make_float4(0, 0, 0, 0); const float s = .5f * w / fmaxf(a.w, 1.f); lay[(size_t)h * n + i] = a.w > 0 ? make_float4((a.x + f.x) * s + q.x - .5f * w * d.x, (a.y + f.y) * s + q.y - .5f * w * d.y, (a.z + f.z) * s + q.z - .5f * w * d.z, 0) : make_float4(0, 0, 0, 0); }
+}
+void leftOver(int n, float4* const* acc, float4* const* fix, const float4* dlay, const float4* den, float4* lay, float4* out) { kLeft<<<(n + 255) / 256, 256>>>(n, acc[0], acc[1], fix[0], fix[1], dlay, den, lay, out); }
 uint32_t listCells(const uint64_t* K, uint32_t cap, uint32_t* list, uint32_t* cnt) { cudaMemsetAsync(cnt, 0, 4); kList<<<(cap + 255) / 256, 256>>>(K, cap, list, cnt); uint32_t n = 0; cudaMemcpy(&n, cnt, 4, cudaMemcpyDeviceToHost); return n; }
 void commitCoarse(const uint32_t* l, uint32_t n, CellE* v, CellE* a, float keep) { if (n) kCoarse<<<(n + 255) / 256, 256>>>(l, n, v, a, keep); }
 void commitFine(const uint32_t* l, uint32_t n, CellV* v, const CellV* a) { if (n) kFine<<<(n + 255) / 256, 256>>>(l, n, v, a); }
@@ -79,31 +104,25 @@ void blurAmb(int3 d, const float* in, float* out) { kBlurAmb<<<g3(d), dim3(8, 8,
 void volCoarse(cudaSurfaceObject_t s, int3 cd, int3 vd, int r, const float* a, const float* b, const float* c) { kVolCoarse<<<g3(cd), dim3(8, 8, 4)>>>(s, cd, vd, r, a, b, c); }
 void volFull(cudaSurfaceObject_t s, int3 cd, int3 vd, int r, const float* a, const float* b, const float* c) { kVolFull<<<g3(vd), dim3(8, 8, 4)>>>(s, cd, vd, r, a, b, c); }
 // Nested haze boxes: spread every cell a little over its neighbours of the same box and write the mean to the texture.
-__global__ void kHaze(cudaSurfaceObject_t s, int n, int nz, int nl, const float4* in, float lim) {
-  const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y, z = blockIdx.z * blockDim.z + threadIdx.z; if (x >= n || y >= n || z >= nz * nl) return; const int l = z / nz; float4 a = make_float4(0, 0, 0, 0);
-  // one lucky ray makes a soft bright blob in the night sky: the brightest cell around counts at most twice as much as the second brightest
-  float m1 = 0, m2 = 0; for (int k = -1; k <= 1; k++) for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { const int X = x + i, Y = y + j, Z = z + k; if (X < 0 || Y < 0 || X >= n || Y >= n || Z < l * nz || Z >= (l + 1) * nz) continue; const float4 v = in[((size_t)Z * n + Y) * n + X]; if (!(v.w > 0)) continue; const float q = (v.x + v.y + v.z) / v.w; if (q > m1) { m2 = m1; m1 = q; } else if (q > m2) m2 = q; }
-  for (int k = -1; k <= 1; k++) for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { const int X = x + i, Y = y + j, Z = z + k; if (X < 0 || Y < 0 || X >= n || Y >= n || Z < l * nz || Z >= (l + 1) * nz) continue; const float4 v = in[((size_t)Z * n + Y) * n + X]; const float w = (float)((2 - abs(i)) * (2 - abs(j)) * (2 - abs(k))), u = m2 > 0 && v.x + v.y + v.z > lim * m2 * v.w ? w * lim * m2 * v.w / (v.x + v.y + v.z) : w; a.x += v.x * u; a.y += v.y * u; a.z += v.z * u; a.w += v.w * w; }
-  const float q = a.w > 0 ? 1 / a.w : 0; put(s, {x, y, z}, f3(a.x * q, a.y * q, a.z * q));
+// One lucky ray makes a soft bright blob in the night sky: a cell counts at most twice as much as the brightest one around it. What that cuts off is light all the same, and a real lamp alone in the night is cut as well:
+// left out, it made the haze 7 % too dark. So it is spread over the cells around, in blocks of 8 x 8 x 4 (ex): nobody sees it there, and nothing is lost.
+#define HZB(n, x, y, z) ((((z) / 4) * ((n) / 8) + (y) / 8) * ((n) / 8) + (x) / 8)
+__global__ void kHazeCut(int n, int nz, int nl, const float4* in, float4* out, float4* ex) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x; if (c >= n * n * nz * nl) return; const int x = c % n, y = c / n % n, z = c / (n * n), l = z / nz; const float4 v = in[c]; out[c] = v; if (!(v.w > 0)) return; float m = 0;
+  for (int k = -1; k <= 1; k++) for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { const int X = x + i, Y = y + j, Z = z + k; if (!(i | j | k) || X < 0 || Y < 0 || X >= n || Y >= n || Z < l * nz || Z >= (l + 1) * nz) continue; const float4 q = in[((size_t)Z * n + Y) * n + X]; if (q.w > 0) m = fmaxf(m, (q.x + q.y + q.z) / q.w); }
+  float4& b = ex[HZB(n, x, y, z)]; atomicAdd(&b.w, v.w); const float s = v.x + v.y + v.z; if (!(m > 0) || s <= 2 * m * v.w) return;
+  const float u = 2 * m * v.w / s; out[c] = make_float4(v.x * u, v.y * u, v.z * u, v.w); atomicAdd(&b.x, v.x * (1 - u)); atomicAdd(&b.y, v.y * (1 - u)); atomicAdd(&b.z, v.z * (1 - u));
 }
-// The same with nothing thrown away. A cell brighter than lim times the brightest of its 26 neighbours owes that to one lucky ray (a lamp met by way of a mirror, say): it is cut down to that, and what was cut goes back to everything around,
-// some eight to sixteen cells wide, as a factor. So the sky keeps its light and loses its clouds. (Cutting outliers down is old; giving the cut back over a wide neighbourhood is what restoreLight() does for the picture.)
-#define HB 8
-__global__ void kHazeCap(int n, int nz, int nl, const float4* in, float lim, float4* cut, float* C) {
-  const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y, z = blockIdx.z * blockDim.z + threadIdx.z; if (x >= n || y >= n || z >= nz * nl) return; const int l = z / nz; const size_t at = ((size_t)z * n + y) * n + x; float4 v = in[at]; if (!(v.w > 0)) { cut[at] = make_float4(0, 0, 0, 0); return; }
-  float m = -1; for (int k = -1; k <= 1; k++) for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { const int X = x + i, Y = y + j, Z = z + k; if (!(i | j | k) || X < 0 || Y < 0 || X >= n || Y >= n || Z < l * nz || Z >= (l + 1) * nz) continue; const float4 q = in[((size_t)Z * n + Y) * n + X]; if (q.w > 0) m = fmaxf(m, (q.x + q.y + q.z) / q.w); }
-  const float s = (v.x + v.y + v.z) / v.w, u = m >= 0 && s > lim * m ? lim * m / s : 1.f; const int b = (n + HB - 1) / HB, bz = (nz + HB - 1) / HB; float* c = C + (((size_t)l * bz + (z % nz) / HB) * b * b + (y / HB) * b + x / HB) * 6;
-  atomicAdd(c, v.x); atomicAdd(c + 1, v.y); atomicAdd(c + 2, v.z); v.x *= u; v.y *= u; v.z *= u; atomicAdd(c + 3, v.x); atomicAdd(c + 4, v.y); atomicAdd(c + 5, v.z); cut[at] = v;
+__global__ void kHaze(cudaSurfaceObject_t s, int n, int nz, int nl, const float4* in, const float4* ex) {
+  const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y, z = blockIdx.z * blockDim.z + threadIdx.z; if (x >= n || y >= n || z >= nz * nl) return; const int l = z / nz; float4 a = make_float4(0, 0, 0, 0), b = a;
+  for (int k = -1; k <= 1; k++) for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { const int X = x + i, Y = y + j, Z = z + k; if (X < 0 || Y < 0 || X >= n || Y >= n || Z < l * nz || Z >= (l + 1) * nz) continue; const float4 v = in[((size_t)Z * n + Y) * n + X]; const float w = (float)((2 - abs(i)) * (2 - abs(j)) * (2 - abs(k))); a.x += v.x * w; a.y += v.y * w; a.z += v.z * w; a.w += v.w * w; }
+  const float fx = (x + .5f) / 8 - .5f, fy = (y + .5f) / 8 - .5f, fz = (z - l * nz + .5f) / 4 - .5f; const int x0 = (int)floorf(fx), y0 = (int)floorf(fy), z0 = (int)floorf(fz);      // between the middles of the blocks
+  for (int k = 0; k < 2; k++) for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) { const int X = x0 + i, Y = y0 + j, Z = z0 + k; if (X < 0 || Y < 0 || Z < 0 || X >= n / 8 || Y >= n / 8 || Z >= nz / 4) continue; const float4 v = ex[((size_t)(l * nz / 4 + Z) * (n / 8) + Y) * (n / 8) + X]; const float w = (1 - fabsf(fx - X)) * (1 - fabsf(fy - Y)) * (1 - fabsf(fz - Z)); b.x += v.x * w; b.y += v.y * w; b.z += v.z * w; b.w += v.w * w; }
+  const float q = a.w > 0 ? 1 / a.w : 0, p = a.w > 0 && b.w > 0 ? 1 / b.w : 0; put(s, {x, y, z}, f3(a.x * q + b.x * p, a.y * q + b.y * p, a.z * q + b.z * p));
 }
-__global__ void kHazeBack(cudaSurfaceObject_t s, int n, int nz, int nl, const float4* cut, const float* C) {
-  const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y, z = blockIdx.z * blockDim.z + threadIdx.z; if (x >= n || y >= n || z >= nz * nl) return; const int l = z / nz; float4 a = make_float4(0, 0, 0, 0);
-  for (int k = -1; k <= 1; k++) for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { const int X = x + i, Y = y + j, Z = z + k; if (X < 0 || Y < 0 || X >= n || Y >= n || Z < l * nz || Z >= (l + 1) * nz) continue; const float4 v = cut[((size_t)Z * n + Y) * n + X]; const float w = (float)((2 - abs(i)) * (2 - abs(j)) * (2 - abs(k))); a.x += v.x * w; a.y += v.y * w; a.z += v.z * w; a.w += v.w * w; }
-  const int b = (n + HB - 1) / HB, bz = (nz + HB - 1) / HB; const float fx = (x + .5f) / HB - .5f, fy = (y + .5f) / HB - .5f, fz = (z % nz + .5f) / HB - .5f; const int X = (int)floorf(fx), Y = (int)floorf(fy), Z = (int)floorf(fz); float g[6] = {0, 0, 0, 0, 0, 0};
-  for (int k = 0; k < 8; k++) { const int i = X + (k & 1), j = Y + (k >> 1 & 1), h = Z + (k >> 2); if (i < 0 || j < 0 || h < 0 || i >= b || j >= b || h >= bz) continue; const float w = (k & 1 ? fx - X : 1 - fx + X) * (k & 2 ? fy - Y : 1 - fy + Y) * (k & 4 ? fz - Z : 1 - fz + Z); const float* c = C + (((size_t)l * bz + h) * b * b + j * b + i) * 6; for (int q = 0; q < 6; q++) g[q] += w * c[q]; }
-  const float q = a.w > 0 ? 1 / a.w : 0; const auto f = [&](int i) { return g[i + 3] > 0 ? fminf(g[i] / g[i + 3], 8.f) : 1.f; }; put(s, {x, y, z}, f3(a.x * q * f(0), a.y * q * f(1), a.z * q * f(2)));
+void hazeFill(cudaSurfaceObject_t s, int n, int nz, int nl, const float4* in, float4* cut, float4* ex) {      // cut: as large as in; ex: one for every 8 x 8 x 4 cells
+  const int m = n * n * nz * nl; cudaMemsetAsync(ex, 0, sizeof(float4) * (m / 256)); kHazeCut<<<(m + 255) / 256, 256>>>(n, nz, nl, in, cut, ex); kHaze<<<g3({n, n, nz * nl}), dim3(8, 8, 4)>>>(s, n, nz, nl, cut, ex);
 }
-void hazeFillWide(cudaSurfaceObject_t s, int n, int nz, int nl, const float4* in, float lim, float4* cut, float* C) { const int b = (n + HB - 1) / HB, bz = (nz + HB - 1) / HB; cudaMemsetAsync(C, 0, (size_t)b * b * bz * nl * 24); kHazeCap<<<g3({n, n, nz * nl}), dim3(8, 8, 4)>>>(n, nz, nl, in, lim, cut, C); kHazeBack<<<g3({n, n, nz * nl}), dim3(8, 8, 4)>>>(s, n, nz, nl, cut, C); }
-void hazeFill(cudaSurfaceObject_t s, int n, int nz, int nl, const float4* in, float lim) { kHaze<<<g3({n, n, nz * nl}), dim3(8, 8, 4)>>>(s, n, nz, nl, in, lim); }
 void resolve(int n, const float4* a, const float4* b, const float4* c, float4* x, float4* y, float4* z) { kResolve<<<(n + 255) / 256, 256>>>(n, a, b, c, x, y, z); }
 
 // Where each pixel's surface was in the previous frame, for the temporal denoiser: pixel movement from previous to current.
@@ -179,7 +198,7 @@ __global__ void kExRead(const uint64_t* K, const uint32_t* list, uint32_t n, con
 void spreadExcess(const uint64_t* K, const uint32_t* l, uint32_t n, const CellP* pos, CellV* val, const CellV* acc, const float3* ex, float4* g, float3 lo, float cell, int3 d) {
   if (!n) return; cudaMemsetAsync(g, 0, (size_t)d.x * d.y * d.z * 12 * sizeof(float4)); kExSplat<<<(n + 255) / 256, 256>>>(K, l, n, pos, acc, ex, g, lo, cell, d); kExRead<<<(n + 255) / 256, 256>>>(K, l, n, pos, val, g, lo, cell, d);
 }
-// The glare of kit/tone.py (6% of the light in four soft kernels), from a pyramid of halved pictures: each kernel is a small blur at the size where it is a few pixels wide.
+// The glare of kit/tone.py (6% of the light in four soft kernels), from a pyramid of halved pictures: each kernel is a small blur at the size where it is a few pixels wide. Black around the picture: with the border repeated outwards, a lamp on the edge glowed 5 times too strongly, one in a corner over 100 times.
 __global__ void kHalf(int w, int h, const float4* in, float4* out) { int i = blockIdx.x * blockDim.x + threadIdx.x, W = w / 2, H = h / 2; if (i >= W * H) return; int x = i % W * 2, y = i / W * 2; const float4 a = in[y * w + x], b = in[y * w + x + 1], c = in[(y + 1) * w + x], d = in[(y + 1) * w + x + 1]; out[i] = make_float4((a.x + b.x + c.x + d.x) * .25f, (a.y + b.y + c.y + d.y) * .25f, (a.z + b.z + c.z + d.z) * .25f, 1); }
 __global__ void kSoft(int w, int h, const float4* in, float4* out, int dx, int dy, float s) {
   int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= w * h) return; int x = i % w, y = i / w, R = min((int)ceilf(3 * s), 14); float4 a = {}; for (int k = -R; k <= R; k++) { const int u = x + k * dx, v = y + k * dy; const float g = expf(-.5f * k * k / (s * s)); a.w += g; if (u < 0 || v < 0 || u >= w || v >= h) continue; const float4 c = in[v * w + u]; a.x += c.x * g; a.y += c.y * g; a.z += c.z * g; } out[i] = make_float4(a.x / a.w, a.y / a.w, a.z / a.w, 1);
@@ -255,8 +274,3 @@ void shareGlints(int w, int h, const float4* over, const float4* sunx, const flo
   if (sunx) { kPoolBlur<<<g, 256>>>(W, H, C, t, 1, 0, s / 4); kPoolBlur<<<g, 256>>>(W, H, t, C, 0, 1, s / 4); kPoolSun<<<g, 256>>>(n, C, A, 4 * 3.14159f * (s / 4) * (s / 4)); }
   kPoolAdd<<<(w * h * up * up + 255) / 256, 256>>>(w * up, h * up, up, in, sp, A, B, out);
 }
-
-#ifdef CLK
-__global__ void kCkSum(const uint32_t* a, size_t n, double* o) { const size_t i0 = (size_t)blockIdx.x * blockDim.x + threadIdx.x; double s[2 * CKN] = {}; for (size_t i = i0; i < n; i += (size_t)gridDim.x * blockDim.x) for (int k = 0; k < 2 * CKN; k++) s[k] += a[i * 2 * CKN + k]; for (int k = 0; k < 2 * CKN; k++) atomicAdd(o + k, s[k]); }
-void ckSum(const uint32_t* a, size_t n, double* o, double* h) { cudaMemsetAsync(o, 0, 2 * CKN * 8, 0); kCkSum<<<512, 256>>>(a, n, o); cudaMemcpy(h, o, 2 * CKN * 8, cudaMemcpyDeviceToHost); }
-#endif

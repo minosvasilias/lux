@@ -2,16 +2,10 @@
 #pragma once
 #include "common.cuh"
 #include "hash.cuh"
-#ifdef INST
 // a surface's owner: two bits of side, seven of its material (scrambled), the rest its copy
 #define OWN(sd, s) (((sd) & 3u) | (s).mat << 2 | ((s).inst + 1) << 9)
 #define OWNC(sd, q) (((sd) & 3u) | (q).inst << 2)
 #define SETOWN(q, sd) (q).inst = (sd) >> 2
-#else
-#define OWN(sd, s) (sd)
-#define OWNC(sd, q) (sd)
-#define SETOWN(q, sd)
-#endif
 FN void putPoint(CellP* pos, int i, const CellP& q, bool fresh, float u) { if (NPT == 1) pos[i] = q; else if (fresh) for (int k = 0; k < NPT; k++) pos[(size_t)i * NPT + k] = q; else pos[(size_t)i * NPT + min((int)(u * NPT), NPT - 1)] = q; }
 FN int insert(uint64_t* K, uint cap, u64 k, bool* fresh = nullptr, int most = 24) {      // most: how many places to try
   uint h = (uint)(mix64(k) & (cap - 1));
@@ -23,7 +17,6 @@ FN void count(int i) { if (P.flags & 2) atomicAdd(&P.counters[i], 1u); }   // de
 // ---- coarse cells: scalar irradiance everywhere light goes, read by secondary rays
 // A cell nobody has lit yet falls back to one four times wider, so light never goes missing just because few rays have been there.
 // Returns everything but the sun, which comes separately because a hit close by is better off testing the sun itself.
-#ifdef INST
 FN int cLev(float3 p, float u) { return min((int)(log2f(fmaxf(len(p - P.cam.o) / P.cdist, 1.f)) + u), P.cmost); }      // far away the cells are larger: a city has too much surface for one size
 FN float ccellAt(float3 p) { return P.ccell * (1 << cLev(p, .5f)); }
 #define CCELL(p) ccellAt(p)
@@ -31,17 +24,8 @@ FN float ccellAt(float3 p) { return P.ccell * (1 << cLev(p, .5f)); }
 // it tries: that gets rare once the table is about two thirds full. Places that find nothing share the cell four times as wide, which may look further. Much visited places come first, so they keep their own cell.
 #define NARROW P.ctry
 #define CS(l) ((l) >= P.cmerge ? side & P.cown : side)      // cells this large are shared by all copies they reach over: a far tower is a thousand small copies, and one cell for each would fill any table. cown: but only by surfaces of one material
-#else
-#define CCELL(p) P.ccell
-#define NARROW 24
-#define CS(l) side
-#endif
 FN float3 coarseE(float3 p, float3 n, uint side, Rng& r, bool reg, float3& sun) { CKF(6)
-#ifdef INST
   const int L0 = cLev(p, rnd(r)), L1 = L0 + 2; float s = P.ccell * (1 << L0);
-#else
-  const int L0 = 0, L1 = 1; float s = P.ccell;
-#endif
   int i = find(P.ckey, P.ccap, cellKey(jitterT(p, n, s, r), n, L0, s, CS(L0))); if (i >= 0 && P.cval[i].n > 0) { count(3); sun = P.cval[i].s; return P.cval[i].e; }
   u64 k = cellKey(p, n, L0, s, CS(L0)), kw = cellKey(p, n, L1, s * 4, CS(L1)); bool fr = false; sun = f3(0.f);
   if (reg) { i = insert(P.ckey, P.ccap, k, &fr, NARROW); if (i < 0 && P.fall && NARROW < 24) { bool f2 = false; const int w = insert(P.ckey, P.ccap, kw, &f2); if (w >= 0 && (f2 || rnd(r) < .1f)) { CellP q; q.p = p + n * (lift(p, n) + 4e-5f); q.n = octEnc(n); SETOWN(q, side); putPoint(P.cpos, w, q, f2, rnd(r)); } } if (i >= 0 && (fr || rnd(r) < .1f)) { CellP q; q.p = p + n * (lift(p, n) + 4e-5f); q.n = octEnc(n); SETOWN(q, side); putPoint(P.cpos, i, q, fr, rnd(r)); if (P.fall) { bool f2 = false; int w = insert(P.ckey, P.ccap, kw, &f2); if (w >= 0) putPoint(P.cpos, w, q, f2, rnd(r)); } } } else i = find(P.ckey, P.ccap, k);
@@ -51,11 +35,7 @@ FN float3 coarseE(float3 p, float3 n, uint side, Rng& r, bool reg = true) { floa
 // ---- guiding: one-metre regions remember from which directions light arrives, learnt while the coarse cells converge
 FN u64 regKey(float3 p, float3 n, uint side) {
   side &= 1;
-#ifdef INST
   const int l = cLev(p, .5f); return cellKey(p, n, 16 + l, P.gcell * (1 << l), side);
-#else
-  return cellKey(p, n, 31, P.gcell, side);
-#endif
 }
 FN int gBin(float3 d, float a, float b) { float z = (1 - d.z) * .5f * GZ + a, f = atan2f(d.y, d.x) * (.5f / PI); f = (f - floorf(f)) * GP + b; int i = min(max((int)floorf(z), 0), GZ - 1), j = (int)floorf(f); j = j < 0 ? j + GP : j >= GP ? j - GP : j; return i * GP + j; }
 FN int gFind(float3 p, float3 n, uint side) { if (!P.gcdf) return -1; int g = find(P.gkey, P.gcap, regKey(p, n, side)); return g >= 0 && P.gcdf[(size_t)g * GB + GB - 1] > 0 ? g : -1; }
@@ -135,9 +115,7 @@ FNN float3 mGather(const Surf& s, const Material& m, float3 wo, float al, Rng& r
   const float z = (all ? 1.f : 16.f) * P.qnorm / (cov > 0 ? fmaxf(cov, .06f) : 1.f); same = S * z; return L * z;
 }
 FN2 Caus caustic(float3 p, float3 ns, Rng& r, int finest = 0, uint metal = 0) {
-#ifdef INST
   if (!P.photonsOn) return {f3(0.f), f3(0.f), 0, f3(0.f), 0};
-#endif
   Caus c = causticSharp(p, ns, r, finest, metal); if (P.qspread > 0) { const int ax = domAxis(ns); for (int lv = P.qw0; lv <= P.qw1; lv++) { bool flat = true; const Caus b = qRead(p, ns, ax, lv, r, metal, flat); c.e += b.e; c.d += b.d; c.g += b.g; c.w += b.w; c.n += b.n; } } return c;
 }
 // From the smooth normal ns to the bump normal n: the light's mean direction gives the new angle and how much the bumps shadow each other (as for direct light); the more its directions
@@ -152,11 +130,7 @@ FN float3 causticE(float3 p, float3 ns, float3 n, Rng& r, int finest = 0, uint s
 FN float ambient3(float3 n0, float3 ns, float3 n) { float c = fmaxf(dot(n0, n), .2f), b = fmaxf(dot(ns, n), .2f), t = sat(.125f * (1 / (b * b) - 1)); return 1 + P.ambK * ((1 + c) * .5f * (1 - .257f * powf(t, .62f)) / c - 1); }
 FN float tilt(float3 n0, float3 n) { float c = fmaxf(dot(n0, n), .2f); return 1 + P.ambK * ((1 + c) * .5f / c - 1); }   // without bump shadowing
 FN float ambient(float3 ns, float3 n) { float c = fmaxf(dot(ns, n), .2f); float t = sat(.125f * (1 / (c * c) - 1)); return 1 + P.ambK * ((1 + c) * .5f * (1 - .257f * powf(t, .62f)) / c - 1); }
-#ifdef INST
 #define FLMAX 14
-#else
-#define FLMAX 9
-#endif
 // ---- fine cells: vector irradiance, sized by the pixel footprint
 FN int fineLevel(float foot, float u, float& size) { const int i = min((int)(log2f(fmaxf(foot * P.cellScale / P.cellMin, 1.f)) + u), FLMAX); size = P.cellMin * (1 << i); return i; }
 FN int fineLevel(float foot, Rng& r, float& size) { float l = log2f(fmaxf(foot * P.cellScale / P.cellMin, 1.f)); int i = min((int)(l + rnd(r)), FLMAX); size = P.cellMin * (1 << i); return i; }
@@ -174,7 +148,6 @@ FN float3 cellE(const CellV& c, float3 n0, float3 ns, float3 n, float* fac = nul
   const float z = (1 + k * ((1 + a) * .5f / a - 1)) * (k * (1 - .257f * powf(t, .62f)) + (1 - k) * bumpShadow(ns, n, V)); if (fac) *fac = z; return cellDir(c, n) * z;
 }
 // ---- haze: texture holds radiance scattered towards any direction, per metre (isotropic haze)
-#ifdef INST
 // Haze over a whole city: eight nested boxes around the camera, each twice as wide as the one inside it, cells of the same height. What they hold: the mean light arriving from all directions.
 FN int hazeLevel(float3 p) { const float q = fmaxf(fabsf(p.x - P.hzc.x), fabsf(p.y - P.hzc.y)) / (P.hzcell * P.hzn * .45f); return q <= 1 ? 0 : min((int)ceilf(log2f(q)), P.hzl - 1); }
 FN float3 hazeAt(float3 p) {
@@ -185,10 +158,3 @@ FN16 float3 march(cudaTextureObject_t, float3, float3, float3 o, float3 d, float
   float a, b; Tr = 1; if (!P.hz || !fogRange(o, d, tmax, a, b)) return f3(0.f); const float sg = P.fog.sigma, A = -expm1f(-sg * (b - a)); Tr = 1 - A; if (A < 2e-4f) return f3(0.f); const int n = A < .03f ? 1 : steps; float3 s = f3(0.f);
   for (int i = 0; i < n; i++) s += hazeAt(o + d * (a - log1pf(-(i + u) / n * A) / sg)); return s * (A / n);
 }
-#else
-FN16 float3 march(cudaTextureObject_t t, float3 lo, float3 inv, float3 o, float3 d, float tmax, int steps, float u, float& Tr) {
-  float a, b; Tr = 1; if (!(P.fog.sigma > 1e-7f) || !fogRange(o, d, tmax, a, b)) return f3(0.f); float L = b - a, dt = L / steps, sg = P.fog.sigma; Tr = expf(-sg * L); float3 s = f3(0.f); float w = expf(-sg * dt), tw = expf(-sg * dt * u);
-  float3 p = (o + d * (a + dt * u) - lo) * inv, q = d * dt * inv;
-  for (int i = 0; i < steps; i++) { float4 v = tex3D<float4>(t, p.x, p.y, p.z); s += f3(v.x, v.y, v.z) * tw; tw *= w; p += q; } return s * dt;
-}
-#endif

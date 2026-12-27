@@ -41,7 +41,6 @@ FN float worth(float3 f, float3 L) { float q = maxc(f) / (P.nee * maxc(L) + 1e-3
 FN void shadowRay(Path& p, Rng& r, float3 o, float3 d, float t, float3 f) {      // ask for a shadow ray. A second one replaces the first at even odds, and then counts double
   if (p.mode) { f *= 2; if (rnd(r) < .5f) { p.sf *= 2; return; } } p.mode = 1; p.so = o; p.sr = d; p.st = t; p.sf = f;
 }
-#ifdef INST
 // Lights for the highlights of a block of pixels. Its pixels ask the same question, which few of a million lamps shine in this wet street, so it is answered once: 256 trips down the light tree from eight points
 // of the block find the candidates, the 32 brightest are kept, and rays from the eight points test which of them can be seen at all. The pixels then choose from the list, knowing each lamp's highlight at their
 // own place. Everything not on the list is still found by the tree and by reflected rays, so nothing is missing on average.
@@ -77,7 +76,6 @@ FN bool tileSample(const TileL& T, uint px, float3 x, Rng& r, float4 u, float3& 
 FN float tileProb(const TileL& T, uint light, uint px, float3 x, const float3* nn, const Lobe* lb, float qt, float S) {      // how likely the above was to choose this light
   const uint q = P.lleaf[light]; for (uint i = 0; i < T.n; i++) if (T.id[i] == q) return S > 0 ? (1 - qt) * tileWorth(T, i, (px % P.w & 7) + .5f, (px / P.w & 7) + .5f, x, nn, lb) / S : 0.f; return qt * lightProb(light, x, nn, lb);
 }
-#endif
 // A path that enters glass splits: k evenly spaced marks, moved by one random number, lie on a line from 0 to 1. Every surface divides its stretch of the line between reflection and refraction in proportion to
 // their share of the light, and a branch is followed if a mark lies on it. So bright branches are always followed, weak ones now and then with more weight, and a pixel's samples do not all repeat the same choice.
 // (The comb of neutron transport codes, Booth 1996, on the tree of reflections inside glass. On average exact.) As soon as only one mark can be left the branch goes on as an ordinary path.
@@ -102,10 +100,8 @@ FN bool shade(Path& p, Rng& r, const Hit& h, bool hit, bool reg) {   // false: t
   if (!hit) { p.L += p.T * sky(d); if (p.sunB) { /* Curved glass shrinks the sun's image to a fraction of a pixel: a rare, blinding hit. Behind such glass the sun counts as a wider, equally strong but dimmer disc: found k * k times as often, still smaller than a pixel. */
     const float k = p.lam > 0 ? P.sunWide : 1.f, c = -dot(d, P.env.sunDir), t = k * P.env.sunTan; if (c > 0 && c * c * (1 + t * t) > 1) { const float3 S = p.T * sunRad(); p.L += S * (1 / (k * k)); if (P.sunx && k > 1) { p.hit = c > P.env.sunCos; p.X = S * ((p.hit ? 1.f : 0.f) - 1 / (k * k)); } } } if (p.first) p.alb = p.T; return false; }
   p.path += h.t; const Material& m = P.mats[h.mat]; p.T *= expv(p.sig * -h.t); Surf s; surface(h, o, d, m, p.cone * p.path * P.lodk, s);
-#ifdef INST
   // fcut: alpha of the last shiny surface (0: none, or a mirror since), fd: way since then. Its lights are looked for twice, by aiming and by following the reflection, and each way counts in proportion to how likely it was to find them (Veach 1995).
   if (m.kind == EMIT) { if (p.flameB && !s.back) { float w = 1; if (p.fcut > 0) { float3 v0, e1, e2; worldTri(h.inst, h.prim, v0, e1, e2); const float t = p.fd + h.t, pr = p.tile >= 0 ? tileProb(P.tl[p.tile], s.light, p.px, p.lx, &p.ln, &p.lb, p.qt, p.lS) : lightProb(s.light, p.lx, &p.ln, &p.lb); w = p.pb / (p.pb + pr * t * t / (fmaxf(fabsf(dot(s.ng, d)), 1e-6f) * .5f * len(cross(e1, e2)) * P.wl[s.light].ntri)); } p.L += p.T * glowOf(m, s) * w; } if (p.first) p.alb = f3(1.f); return false; }
-#endif
   if (m.kind == EMIT) { if (m.pad && p.fcut > 0 && h.t > p.fcut) return false; if (p.rough ? p.flameB && m.pad : p.flameB || !m.pad) p.L += p.T * m.color * m.strength; if (p.first) p.alb = f3(1.f); return false; }
   if (m.kind == GLASS) { if (p.lam <= 0) p.Lw = p.L; const bool on = P.comb > 1 ? glassComb(p, m, s, wo, r) : glassStep(m, s, wo, r, p.T, p.d, p.sig, p.lam, &p.wl, &p.u, &p.uw); p.straight = false; if (!on) return false; p.o = offGlass(s, p.d, p.sig, p.T); p.sunB = p.flameB = SPECLIT || !p.rough; p.fcut = 0; }
   else {
@@ -115,11 +111,7 @@ FN bool shade(Path& p, Rng& r, const Hit& h, bool hit, bool reg) {   // false: t
         float w = 1; float3 H, wi; if (al < 1e-5f) wi = mirror(s.nv, s.ng, wo); else { if (!ggxSample(s.nv, wo, al, pick(p, r), pick(p, r), wi, w, H)) return false; if (dot(wi, s.ng) <= 0) wi = norm(wi - s.ng * (2 * dot(wi, s.ng))); }
         p.T *= w; p.d = wi; p.o = off(s, wi); p.straight = false; p.sunB = p.flameB = SPECLIT || !p.rough; p.fcut = 0;
       } else {
-#ifdef INST
         p.fd += h.t;
-#else
-        if (p.fcut > 0) p.fcut = fmaxf(p.fcut - h.t, 1e-6f);
-#endif
              // straight on: the flames further away still belong to the last shiny surface's shadow rays
         p.T *= s.col; if (m.kind == WATER) p.o = off(s, d); else if (fork(p, r, m.thru)) { p.o = off(s, d); p.side ^= m.tex >= 0; }
         else {   // light diffused through the pane
@@ -131,11 +123,7 @@ FN bool shade(Path& p, Rng& r, const Hit& h, bool hit, bool reg) {   // false: t
       }
     } else {
       const bool dm = m.kind == METAL, gs = a0 > .005f, gf = a0 > .1f; 
-#ifdef INST
       const float fcut = gs ? al : 0.f; const Lobe lb = {wo, s.nv, al, 0}; const float qs = dm ? 1.f : fminf(1.f, F0 * P.clampv); float qt = 1, lS = 0; const int tl = P.tl && p.straight && gs ? (int)((p.px / P.w >> 3) * P.tlw + (p.px % P.w >> 3)) : -1;
-#else
-      const float fcut = P.flamecut > 0 && gs && !gf && !p.rough ? P.flamecut * P.flameR / al : 0.f;
-#endif
            /* a surface between mirror and rough: flames that look smaller than its highlight is wide are aimed at (further away than fcut), nearer ones are found by the reflected ray */
       const float F = dm ? 1.f : F0; const float3 kd = dm ? f3(0.f) : s.col * (1 - F); if (p.first) { p.alb = dm ? s.col : kd + f3(F); p.nrm = s.n; p.first = false; }
       const bool blur = !dm && s.r0 >= P.rspec && F < P.rspecF;   // a rough coat reflects a blurred world: take it from the light cell and stop there
@@ -167,25 +155,15 @@ FN bool shade(Path& p, Rng& r, const Hit& h, bool hit, bool reg) {   // false: t
           f = p.T * f * P.env.sunIrr; const float q = worth(f, p.L); if (rnd(r) < q) count(p.depth ? 12 : 11), shadowRay(p, r, shadowFrom(s, wi), wi, FARS, f * (1 / q));
         }
         if (!(CUT & 8) && (gf || fcut > 0) && !blur) { float t; float3 lw;
-#ifdef INST
           float pd; if (tl >= 0 ? tileSample(P.tl[tl], p.px, s.p, r, sobol4(p.si, p.sd ^ 0x2545f491u), wi, t, lw, &s.ns, &lb, pd, qt, lS) : flameSample(s.p, r, wi, t, lw, nullptr, false, &s.ns, &pd, &lb)) {
-#else
-          if (flameSample(s.p, r, wi, t, lw) && t > fcut) {
-#endif
-#ifdef INST
             float g = ggxEval(s.nv, wo, wi, al, H); if (g > 0) g *= pd / (pd + qs * ggxPdf(s.nv, wo, H, al)); if (dot(wi, s.ng) <= 0) g = 0;
-#else
-            const float g = ggxEval(s.nv, wo, wi, al, H) * glossSide(s.ns, s.nv, wi);
-#endif
             const float3 f = p.T * lw * (dm ? f82(s.col, m.edge, dot(wo, H)) * g : f3(F * g)); const float q = worth(f, p.L); if (rnd(r) < q) { count(p.depth ? 14 : 13); float3 d2; const float3 o2 = lampFrom(s, wi, t, d2); shadowRay(p, r, o2, d2, t, f * (1 / q)); } } }
         if (blur) return false;
       }
       float w = 1; float3 wi, H = s.n; if (!dm) { const float q = fminf(1.f, F * P.clampv); if (!fork(p, r, q)) return false; p.T *= F / q; }
       if (al < 1e-5f) wi = mirror(s.nv, s.ng, wo); else if (!ggxSample(s.nv, wo, al, pick(p, r), pick(p, r), wi, w, H) || dot(wi, s.ng) <= 0) return false;
       if (dm) p.T *= f82(s.col, m.edge, dot(wo, H)); p.T *= w; p.d = wi; p.o = off(s, wi); p.sunB = !gs && !p.rough; p.flameB = SPECLIT || !gf && !p.rough; p.fcut = fcut;
-#ifdef INST
       p.fd = 0; p.straight = false; p.tile = tl; p.qt = qt; p.lS = lS; if (gs) { p.pb = qs * ggxPdf(s.nv, wo, H, al); p.lx = s.p; p.ln = s.ns; p.lb = lb; }
-#endif
       p.rough |= gf; p.cone += .25f * al;
     }
   }
